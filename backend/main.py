@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from playwright.async_api import async_playwright, TimeoutError as BrowserTimeout
+from playwright.async_api import async_playwright, Error as BrowserError, TimeoutError as BrowserTimeout
 from pydantic import BaseModel, Field
 from pwdlib import PasswordHash
 from security import PublicProxy, validate_url
@@ -43,6 +43,7 @@ def database():
 
 @asynccontextmanager
 async def lifespan(app):
+    logging.getLogger('uvicorn.error').info('FastAPI event loop: %s', type(asyncio.get_running_loop()).__name__)
     with database() as db:
         db.executescript('''
         CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL);
@@ -149,31 +150,69 @@ def preview_image(preview_id: int, user=Depends(current_user)):
 
 
 async def capture(url):
+    # Uvicorn reload uses SelectorEventLoop on Windows, which cannot spawn
+    # Playwright's driver. Keep all driver/browser objects on a worker-owned loop.
+    return await asyncio.to_thread(capture_in_worker, url)
+
+
+def capture_in_worker(url):
+    factory = asyncio.ProactorEventLoop if os.name == 'nt' else asyncio.new_event_loop
+    with asyncio.Runner(loop_factory=factory) as runner:
+        logging.getLogger('uvicorn.error').info('Playwright worker event loop: %s', type(runner.get_loop()).__name__)
+        return runner.run(capture_async(url))
+
+
+async def capture_async(url):
     async with async_playwright() as p:
-        browser = await p.chromium.launch(proxy={'server': app.state.proxy, 'bypass': '<-loopback>'}, args=['--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'])
-        try:
-            context = await browser.new_context(viewport={'width': 1440, 'height': 1000}, service_workers='block', accept_downloads=False)
-            async def guard(route):
-                if route.request.url.split(':', 1)[0] not in ('http', 'https'):
-                    await route.abort()
-                else:
-                    await route.continue_()
-            await context.route('**/*', guard)
-            await context.route_web_socket('**/*', lambda ws: ws.close())
-            page = await context.new_page()
-            response = await page.goto(url, wait_until='domcontentloaded', timeout=30000)
-            if not response or response.status >= 400:
-                raise HTTPException(422, 'The website refused access or returned an error. No preview was saved.')
-            if 'text/html' not in response.headers.get('content-type', ''):
-                raise HTTPException(422, 'This URL is not an HTML web page.')
-            await page.wait_for_timeout(1500)
-            title = (await page.title()).lower()
-            body = (await page.locator('body').inner_text(timeout=5000))[:3000].lower()
-            if any(term in title + ' ' + body for term in ('verify you are human', 'access denied', 'just a moment...', 'unusual traffic', 'captcha', 'request blocked')):
-                raise HTTPException(422, 'The website blocked automated access or requires verification. No preview was saved.')
-            return await page.screenshot(type='png', full_page=False, timeout=10000)
-        finally:
-            await browser.close()
+        for engine in ('chromium', 'firefox'):
+            try:
+                # Bound each attempt so the fallback fits the overall API deadline.
+                async with asyncio.timeout(30):
+                    return await capture_with_browser(p, engine, url)
+            except (BrowserError, TimeoutError):
+                if engine == 'firefox':
+                    raise
+                logging.getLogger(__name__).info('Chromium transport/capture failed; trying Firefox')
+
+
+async def capture_with_browser(p, engine, url):
+    options = {'proxy': {'server': app.state.proxy}}
+    if engine == 'chromium':
+        options['proxy']['bypass'] = '<-loopback>'
+        options['args'] = ['--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp']
+    else:
+        options['firefox_user_prefs'] = {
+            'media.peerconnection.enabled': False,
+            'network.proxy.no_proxies_on': '',
+            'network.proxy.allow_hijacking_localhost': True,
+            'network.http.http3.enable': False,
+            'network.dns.disablePrefetch': True,
+            'network.prefetch-next': False,
+        }
+    browser = await getattr(p, engine).launch(**options)
+    try:
+        context = await browser.new_context(viewport={'width': 1440, 'height': 1000}, service_workers='block', accept_downloads=False)
+        async def guard(route):
+            if route.request.url.split(':', 1)[0] not in ('http', 'https'):
+                await route.abort()
+            else:
+                await route.continue_()
+        await context.route('**/*', guard)
+        await context.route_web_socket('**/*', lambda ws: ws.close())
+        page = await context.new_page()
+        response = await page.goto(url, wait_until='domcontentloaded', timeout=25000)
+        if not response or response.status >= 400:
+            raise HTTPException(422, 'The website refused access or returned an error. No preview was saved.')
+        if 'text/html' not in response.headers.get('content-type', ''):
+            raise HTTPException(422, 'This URL is not an HTML web page.')
+        await page.wait_for_timeout(1500)
+        title = (await page.title()).lower()
+        body = (await page.locator('body').inner_text(timeout=5000))[:3000].lower()
+        if any(term in title + ' ' + body for term in ('verify you are human', 'access denied', 'just a moment...', 'unusual traffic', 'captcha', 'request blocked')):
+            raise HTTPException(422, 'The website blocked automated access or requires verification. No preview was saved.')
+        return await page.screenshot(type='png', full_page=False, timeout=10000)
+    finally:
+        await browser.close()
 
 
 @app.post('/api/previews', status_code=201)

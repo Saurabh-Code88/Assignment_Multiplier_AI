@@ -5,7 +5,7 @@ A full-stack application for capturing website screenshots and saving them in a 
 ## Features
 
 - Signup and login with JWT authentication and Argon2id password hashing.
-- Real website screenshots captured with Playwright Chromium.
+- Real website screenshots captured with Playwright Chromium and a Firefox fallback.
 - User-owned previews stored with their URL and creation date in SQLite.
 - Responsive dashboard with loading indicators and meaningful error messages.
 - Public HTTP(S) URL validation and private-network access protection.
@@ -17,7 +17,7 @@ A full-stack application for capturing website screenshots and saving them in a 
 | Frontend | React, Vite, CSS |
 | Backend | Python, FastAPI |
 | Database | SQLite |
-| Screenshots | Playwright, Chromium |
+| Screenshots | Playwright, Chromium, Firefox |
 | Authentication | PyJWT, pwdlib with Argon2id |
 | Testing | pytest, FastAPI TestClient, Playwright |
 
@@ -59,13 +59,15 @@ Run these commands from the project root using Windows PowerShell:
 ```powershell
 python -m venv backend/.venv
 backend/.venv/Scripts/python -m pip install -r backend/requirements.txt
-backend/.venv/Scripts/python -m playwright install chromium
+backend/.venv/Scripts/python -m playwright install chromium firefox
 cd frontend
 npm ci
 cd ..
 ```
 
-On macOS/Linux, use `python3` and replace `.venv/Scripts/python` with `.venv/bin/python`. On Linux, install Chromium's system dependencies if needed using `backend/.venv/bin/python -m playwright install --with-deps chromium`.
+On macOS/Linux, use `python3` and replace `.venv/Scripts/python` with `.venv/bin/python`. On Linux, install browser system dependencies if needed using `backend/.venv/bin/python -m playwright install --with-deps chromium firefox`.
+
+Chromium is the primary capture engine. Firefox is used as a fallback for browser transport or capture errors; both use the same public-network-only proxy. Existing installations should rerun the browser installation command above to add Firefox. Explicit access errors and recognized verification pages are not retried in another engine.
 
 ## Environment Configuration
 
@@ -102,6 +104,15 @@ Start the backend in one terminal, from the project root:
 ```powershell
 cd backend
 .venv/Scripts/python -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
+```
+
+On Windows, including Python 3.12, Playwright uses a worker-owned Proactor loop to support subprocesses with or without `--reload`. Logs identify the server and capture-worker loops.
+
+For normal local execution without automatic reload:
+
+```powershell
+cd backend
+.venv/Scripts/python -m uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
 Start the frontend in another terminal, from the project root:
