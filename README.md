@@ -2,6 +2,16 @@
 
 A full-stack application for capturing website screenshots and saving them in a private, persistent preview library.
 
+## Screenshots
+
+![Dashboard showing the URL capture form and saved website previews](docs/screenshots/dashboard.webp)
+
+*Dashboard: generate website screenshots and browse saved previews. Personal email redacted.*
+
+![Login screen with email and password fields](docs/screenshots/login.webp)
+
+*Login: sign in to access your private preview library.*
+
 ## Features
 
 - Signup and login with JWT authentication and Argon2id password hashing.
